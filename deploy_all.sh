@@ -1,29 +1,30 @@
 #!/usr/bin/env bash
 # ============================================================
-# deploy_all.sh - one-shot fix:
+# deploy_all.sh v3 - one-shot, permanent anti-504:
 #   1) installers + QR download into each site's downloads/
 #   2) tutorial videos into each site's videos/
-#   3) RELIABLE restart: kill old -> ACTIVELY start each site
-#      (does NOT rely on watchdog alone -> fixes 504)
+#   3) ACTIVE restart (do NOT rely on app watchdog alone)
+#   4) SYSTEM cron watchdog (every minute) + @reboot autostart
+#      -> even if all app processes die, cron brings them back
 # Auto-detects site dirs under /opt. Console ASCII-only (VNC safe).
 # ============================================================
 set -u
 TS=$(date +%Y%m%d_%H%M%S)
 RAW="https://raw.githubusercontent.com/WERLK/music-data/main"
 GH1="https://ghproxy.net/$RAW"
-echo "========== DEPLOY ALL $TS =========="
+echo "========== DEPLOY ALL v3 $TS =========="
 
-# ---- 1) detect site dirs ----
+# ---- detect site dirs ----
 SITES=""
 while IFS= read -r DB; do
   APP=$(dirname "$(dirname "$DB")")
   [ -f "$APP/app/routes/api.py" ] || continue
+  [ -f "$APP/start_server.sh" ] || continue
   case " $SITES " in *" $APP "*) ;; *) SITES="$SITES $APP" ;; esac
 done < <(find /opt -maxdepth 4 -type f -name hanger.db 2>/dev/null)
 if [ -z "$SITES" ]; then echo "[ERROR] no site found under /opt"; echo "========== ABORT =========="; exit 1; fi
-echo "[1/6] sites found:$SITES"
+echo "[1/7] sites found:$SITES"
 
-# download helper: raw then ghproxy; remove partial files on failure
 fetch(){
   local url="$1" out="$2"
   rm -f "$out"
@@ -33,11 +34,11 @@ fetch(){
   rm -f "$out"; return 1
 }
 
-# ---- 2) download installers + videos into each site ----
+# ---- 2) installers + videos ----
 for APP in $SITES; do
   DL="$APP/downloads"; VD="$APP/videos"
   mkdir -p "$DL" "$VD"
-  echo "[2/6] $APP"
+  echo "[2/7] $APP installers+videos"
   fetch "music-coin-android.apk" "$DL/音乐金币代挂-v1.0-在线版.apk" && echo "  apk OK" || echo "  apk FAIL"
   fetch "music-coin-ios-source.zip" "$DL/音乐金币代挂-iOS源码.zip" && echo "  ios OK" || echo "  ios FAIL"
   cat > "$DL/安装说明.txt" <<'EOF'
@@ -54,47 +55,73 @@ EOF
   done
 done
 
-# ---- 3) figure out each site's port (process env > watchdog.log > default) ----
-guess_port(){
-  local APP="$1" DEF="$2" p=""
+# ---- 3) map each site to its port (process env > logs > default by index) ----
+declare -A PM
+i=0
+for APP in $SITES; do
+  i=$((i+1)); DEF=$((5799+i)); P=""
   for pid in $(pgrep -f '[r]un.py' 2>/dev/null); do
-    local cwd; cwd=$(readlink -f /proc/$pid/cwd 2>/dev/null)
+    cwd=$(readlink -f /proc/$pid/cwd 2>/dev/null)
     [ "$cwd" = "$APP" ] || continue
-    p=$(tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep '^PORT=' | head -1 | cut -d= -f2)
-    [ -n "$p" ] && break
+    P=$(tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep '^PORT=' | head -1 | cut -d= -f2)
+    [ -n "$P" ] && break
   done
-  [ -z "$p" ] && p=$(grep -oE 'PORT=[0-9]+|监听端口 [0-9]+' "$APP/data/watchdog.log" 2>/dev/null | tail -1 | grep -oE '[0-9]+')
-  echo "${p:-$DEF}"
-}
+  if [ -z "$P" ]; then
+    P=$(grep -hoE 'PORT=[0-9]+|监听端口 [0-9]+' "$APP/data/watchdog.log" "$APP/data/启动日志.log" 2>/dev/null | grep -oE '[0-9]+' | grep -E '^58[0-9][0-9]$' | tail -1)
+  fi
+  [ -z "$P" ] && P="$DEF"
+  PM[$APP]="$P"
+  echo "[3/7] $APP -> port $P"
+done
 
 # ---- 4) stop old processes ----
-echo "[3/6] stop old processes"
+echo "[4/7] stop old processes"
 pkill -f '[r]un.py' 2>/dev/null || true
 pkill -f '[w]atchdog.sh' 2>/dev/null || true
 sleep 2
 
-# ---- 5) ACTIVELY start each site (start_server.sh pulls up proxies + watchdog + flask) ----
-echo "[4/6] start services actively"
-i=0
+# ---- 5) ACTIVE start ----
+echo "[5/7] start services actively"
 for APP in $SITES; do
-  i=$((i+1))
-  PORT=$(guess_port "$APP" $((5799+i)))
-  echo "  $APP -> port $PORT"
+  P=${PM[$APP]}
+  echo "  $APP -> $P"
   cd "$APP"
-  PORT="$PORT" setsid bash "$APP/start_server.sh" > "$APP/data/启动日志.log" 2>&1 < /dev/null &
+  PORT="$P" setsid bash "$APP/start_server.sh" > "$APP/data/boot.log" 2>&1 < /dev/null &
 done
-echo "[5/6] waiting 25s for boot..."
-sleep 25
 
-# ---- 6) verify ----
-echo "[6/6] verify:"
-for p in 5800 5801; do
-  echo -n "  port $p: "
-  curl -s -m 6 "http://127.0.0.1:$p/health" || echo DOWN
+# ---- 6) install SYSTEM cron watchdog (the real anti-504 guarantee) ----
+CRONF="/etc/cron.d/music-coin-watchdog"
+{
+  echo "# music-coin anti-504 watchdog - managed by deploy_all.sh"
+  echo "SHELL=/bin/bash"
+  echo "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  for APP in $SITES; do
+    P=${PM[$APP]}
+    echo "* * * * * root /usr/bin/curl -s -m 5 http://127.0.0.1:$P/health >/dev/null 2>&1 || /bin/bash -c 'cd $APP && PORT=$P setsid bash start_server.sh >> data/boot.log 2>&1 < /dev/null'"
+  done
+  RB=""
+  for APP in $SITES; do
+    P=${PM[$APP]}
+    RB="$RB cd $APP && PORT=$P setsid bash start_server.sh >> data/boot.log 2>&1 < /dev/null;"
+  done
+  echo "@reboot root /bin/bash -c '$RB'"
+} > "$CRONF"
+chmod 644 "$CRONF"
+# make sure cron daemon is running
+systemctl is-active --quiet cron 2>/dev/null || systemctl start cron 2>/dev/null || service cron start 2>/dev/null || /usr/sbin/cron 2>/dev/null || true
+echo "[6/7] system cron watchdog installed:"
+sed 's/^/    /' "$CRONF"
+
+# ---- 7) verify ----
+echo "[7/7] waiting 25s then verify..."
+sleep 25
+for P in 5800 5801; do
+  echo -n "  port $P: "
+  curl -s -m 6 "http://127.0.0.1:$P/health" || echo DOWN
   echo
 done
 for APP in $SITES; do
-  echo "  $APP 启动日志 tail:"
-  tail -6 "$APP/data/启动日志.log" 2>/dev/null | sed 's/^/    /'
+  echo "  $APP boot.log tail:"
+  tail -6 "$APP/data/boot.log" 2>/dev/null | sed 's/^/    /'
 done
 echo "========== DONE =========="
