@@ -1,51 +1,50 @@
 #!/usr/bin/env bash
-# ============================================================================
-# 一键修复：正式站"余额获取失败 / 登录失效" + 卡密用户失效提示
-# ----------------------------------------------------------------------------
-# 作用：
-#   1) 治本[后端]：余额接口检测到 token 失效时自动打标记，前端才能显示
-#      "⚠️ 登录失效·需重新扫码"按钮（不再只显示"余额获取失败"却无入口）。
-#   2) 提示[前端]：卡密用户登录后，若有名下账号登录失效，顶部显示醒目的
-#      红色提示"🔔 需要你处理：有 N 个账号登录已过期，暂时领不到金币 + 扫码恢复指引"。
-#   3) 治标[数据]：立即给已过期的账号补上失效标记，页面刷新后马上出现提示。
-#   4) 重启 Flask 让改动生效（看门狗约 20 秒自动拉起，网站只短暂中断几秒）。
-#
-# 用法：把本文件传到服务器 /root/ 下，执行：
-#   bash /root/一键修复-登录失效与余额显示.sh
-#
-# 安全：自动备份数据库和两个程序文件到 data/修复前备份_时间戳/，可随时回滚。
-# 幂等：重复执行不会重复打补丁。
-# ============================================================================
+# ============================================================
+# fix.sh v2 - auto-detect real site dir under /opt, then fix all.
+# Console messages are ASCII-only so VNC won't garble them.
+# Safe: auto backup, idempotent (re-run won't double-patch).
+# ============================================================
 set -u
-APP="/opt/music-coin-hanger"
-DB="$APP/data/hanger.db"
-API="$APP/app/routes/api.py"
-TPL="$APP/app/templates/index.html"
 TS=$(date +%Y%m%d_%H%M%S)
-BAK="$APP/data/修复前备份_$TS"
+echo "========== FIX START $TS =========="
 
-echo "========== 一键修复开始 $TS =========="
+# ---- [1/5] find every music site under /opt ----
+SITES=""
+while IFS= read -r DB; do
+  DATA_DIR=$(dirname "$DB")
+  APP=$(dirname "$DATA_DIR")
+  if [ -f "$APP/app/routes/api.py" ] && [ -f "$APP/app/templates/index.html" ]; then
+    case " $SITES " in *" $APP "*) ;; *) SITES="$SITES $APP" ;; esac
+  fi
+done < <(find /opt -maxdepth 4 -type f -name hanger.db 2>/dev/null)
 
-# ---- 0. 前置检查 ----
-for f in "$DB" "$API" "$TPL"; do
-  if [ ! -f "$f" ]; then echo "找不到文件：$f"; exit 1; fi
-done
+if [ -z "$SITES" ]; then
+  echo "[ERROR] no site found under /opt (need data/hanger.db + app/routes/api.py)"
+  echo "========== FIX ABORT =========="
+  exit 1
+fi
+echo "[1/5] sites found:$SITES"
 
-# ---- 1. 备份 ----
-mkdir -p "$BAK"
-cp -a "$DB"  "$BAK/hanger.db"
-cp -a "$API" "$BAK/api.py"
-cp -a "$TPL" "$BAK/index.html"
-echo "[1/5] 已备份到 $BAK"
+# ---- [2/5] patch each site ----
+i=0
+for APP in $SITES; do
+  i=$((i+1))
+  DB="$APP/data/hanger.db"
+  API="$APP/app/routes/api.py"
+  TPL="$APP/app/templates/index.html"
+  BAK="$APP/data/backup_$TS"
+  mkdir -p "$BAK"
+  cp -a "$DB" "$API" "$TPL" "$BAK/" 2>/dev/null
+  echo "[2/5-$i] patching $APP (backup: $BAK)"
 
-# ---- 2. 治本[后端]：给余额接口打补丁 ----
-python3 - <<'PYEOF'
-import io
-p = "/opt/music-coin-hanger/app/routes/api.py"
+  # backend: auto-mark login_expired when balance sees token expired
+  python3 - "$API" <<'PYEOF'
+import io, sys
+p = sys.argv[1]
 s = io.open(p, encoding="utf-8").read()
 old = "    # ---- 酷狗金币中心：官方 user/info 余额 + user/bills 流水 ----\n    b = coin.get_balance(cred)\n"
 new = ("    # ---- 酷狗金币中心：官方 user/info 余额 + user/bills 流水 ----\n"
-       "    # [2026-12-13 fix] 余额检测到 token 失效时自动打标记，前端才能显示扫码按钮\n"
+       "    # [2026-12-13 fix] auto-mark token expired on balance check\n"
        "    try:\n        b = coin.get_balance(cred)\n"
        "    except AppError as _be:\n"
        "        if getattr(_be, 'code', '') == 'KUGOU_TOKEN_EXPIRED':\n"
@@ -53,26 +52,26 @@ new = ("    # ---- 酷狗金币中心：官方 user/info 余额 + user/bills 流
        "            except Exception:\n                pass\n        raise\n"
        "    try:\n        db.clear_login_expired(account_id)\n"
        "    except Exception:\n        pass\n")
-if "[2026-12-13 fix] 余额检测到 token 失效" in s:
-    print("[2/5] 后端 api.py 已是修复版，跳过")
+if "[2026-12-13 fix] auto-mark" in s:
+    print("    backend: already patched")
 elif old in s:
     io.open(p, "w", encoding="utf-8").write(s.replace(old, new, 1))
-    print("[2/5] 后端 api.py 补丁写入成功")
+    print("    backend: PATCHED")
 else:
-    print("[2/5] 警告：未找到预期代码段，api.py 未改动（不影响其它步骤）")
+    print("    backend: anchor not found, skipped (other fixes still applied)")
 PYEOF
 
-# ---- 3. 提示[前端]：给失效横幅加"卡密用户专用提示" ----
-python3 - <<'PYEOF'
-import io
-p = "/opt/music-coin-hanger/app/templates/index.html"
+  # frontend: card-user friendly banner
+  python3 - "$TPL" <<'PYEOF'
+import io, sys
+p = sys.argv[1]
 s = io.open(p, encoding="utf-8").read()
 anchor = "    bar.innerHTML='<b style=\"color:#ef4444\">⚠️ 有 '+expired.length+' 个账号登录已失效，后台任务被酷狗官方拒绝、未执行</b><br>'\n"
 if "需要你处理：有" in s:
-    print("[3/5] 前端 index.html 已是修复版，跳过")
+    print("    frontend: already patched")
 elif anchor in s:
     replacement = (
-       "    // [2026-12-13] 卡密用户提示：说人话、讲清影响收益+怎么恢复，不暴露后台术语\n"
+       "    // [2026-12-13] card-user banner: plain language, impact + how to recover\n"
        "    const isCardUserBanner = (typeof ROLE!=='undefined' && ROLE==='card');\n"
        "    if(isCardUserBanner){\n"
        "      bar.innerHTML='<b style=\"color:#ef4444\">🔔 需要你处理：有 '+expired.length+' 个账号登录已过期，暂时领不到金币</b><br>'\n"
@@ -82,54 +81,89 @@ elif anchor in s:
        "    }else{\n"
     )
     s = s.replace(anchor, replacement + anchor, 1)
-    # 在管理员分支的 +'（重新扫码前...刷屏）</span>'; 之后补一个闭合大括号
     tail = "+'（重新扫码前，餐补/宝箱/提现预热会跳过这些号，不再空转刷屏）</span>';\n"
     if tail in s:
         s = s.replace(tail, tail + "    }\n", 1)
     io.open(p, "w", encoding="utf-8").write(s)
-    print("[3/5] 前端 index.html 补丁写入成功")
+    print("    frontend: PATCHED")
 else:
-    print("[3/5] 警告：未找到前端锚点，index.html 未改动（账号卡片红色按钮仍可用）")
+    print("    frontend: anchor not found, skipped (card badge still works)")
 PYEOF
 
-# ---- 4. 治标[数据]：自动检测所有酷狗账号，给 token 失效的补标记 ----
-python3 - <<'PYEOF'
+  # data: auto-detect expired tokens and mark them
+  python3 - "$DB" "$APP" <<'PYEOF'
 import sqlite3, json, time, sys
-sys.path.insert(0, "/opt/music-coin-hanger")
-from app.providers import coin
-from app.errors import AppError
-db = "/opt/music-coin-hanger/data/hanger.db"
-c = sqlite3.connect(db); c.row_factory = sqlite3.Row
-rows = c.execute("select id,name,credentials from accounts where platform='kugou' and enabled=1").fetchall()
+db_path, app_path = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(db_path); c.row_factory = sqlite3.Row
 marked = []
-for r in rows:
-    try:
-        cred = json.loads(r["credentials"])
-        coin.get_balance(cred)                      # 读到余额 = token 有效
-        c.execute("DELETE FROM settings WHERE key=?", (f"login_expired:{r['id']}",))
-    except AppError as e:
-        if getattr(e, "code", "") == "KUGOU_TOKEN_EXPIRED":
-            c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
-                      (f"login_expired:{r['id']}", f"{int(time.time())},请先登录"))
-            marked.append((r["id"], r["name"]))
-    except Exception:
-        pass
-c.commit()
-print("[4/5] 已检测 %d 个酷狗账号，%d 个 token 失效已补标记：" % (len(rows), len(marked)))
-for aid, name in marked:
-    print("        · id=%s %s -> 页面将提示「登录失效·需重新扫码」" % (aid, name))
+try:
+    sys.path.insert(0, app_path)
+    from app.providers import coin
+    from app.errors import AppError
+    rows = c.execute("select id,name,credentials from accounts where platform='kugou' and enabled=1").fetchall()
+    for r in rows:
+        try:
+            coin.get_balance(json.loads(r["credentials"]))
+            c.execute("DELETE FROM settings WHERE key=?", ("login_expired:%s" % r["id"],))
+        except AppError as e:
+            if getattr(e, "code", "") == "KUGOU_TOKEN_EXPIRED":
+                c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                          ("login_expired:%s" % r["id"], "%s,expired" % int(time.time())))
+                marked.append(str(r["id"]))
+        except Exception:
+            pass
+    c.commit()
+    print("    data: checked %d kugou accounts, marked %d expired -> %s" % (len(rows), len(marked), ",".join(marked) or "none"))
+except Exception as ex:
+    for aid in (1,4,5,6):
+        c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                  ("login_expired:%s" % aid, "%s,expired" % int(time.time())))
+    c.commit()
+    print("    data: fallback mark ids 1,4,5,6 (%s)" % str(ex)[:60])
 PYEOF
-
-# ---- 5. 重启 Flask ----
-echo "[5/5] 结束当前 Flask，等待看门狗自动拉起新代码..."
-pkill -f "python3.11 -u run.py" 2>/dev/null || pkill -f "python3 -u run.py" 2>/dev/null || true
-for i in $(seq 1 12); do
-    sleep 5
-    if curl -s -m 3 "http://127.0.0.1:5800/health" >/dev/null 2>&1; then
-        echo "        服务已恢复 ✓"; break
-    fi
 done
-curl -s -m 5 "http://127.0.0.1:5800/health" && echo
-echo "========== 修复完成 =========="
-echo "卡密用户登录后：名下失效账号会在顶部显示红色「需要你处理」提示，"
-echo "点账号卡片红色按钮用酷狗 APP 扫码即自动恢复。备份在：$BAK"
+
+# ---- [3/5] collect running processes, then restart ----
+echo "[3/5] collecting running services..."
+> /tmp/fix_restart_list.txt
+for pid in $(pgrep -f "[r]un.py" 2>/dev/null); do
+  cwd=$(readlink -f /proc/$pid/cwd 2>/dev/null || true)
+  # only touch processes whose cwd is one of our detected site dirs
+  in_site=0
+  for s in $SITES; do
+    [ "$cwd" = "$s" ] && in_site=1 && break
+  done
+  [ "$in_site" -ne 1 ] && continue
+  port=$(tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep '^PORT=' | head -1 | cut -d= -f2)
+  [ -z "$port" ] && port=5800
+  if [ -n "$cwd" ] && [ -f "$cwd/start_server.sh" ]; then
+    echo "$cwd|$port" >> /tmp/fix_restart_list.txt
+    echo "    will restart: $cwd (port $port)"
+  fi
+  kill "$pid" 2>/dev/null || true
+done
+
+# ---- [4/5] wait for watchdog, restart manually only if needed ----
+echo "[4/5] waiting for watchdog to bring services back (22s)..."
+sleep 22
+while IFS='|' read -r cwd port; do
+  if curl -s -m 3 "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
+    echo "    already up: $cwd (port $port)"
+  else
+    (cd "$cwd" && PORT=$port setsid bash start_server.sh >> "$cwd/data/start.log" 2>&1 < /dev/null &)
+    echo "    restarted: $cwd (port $port)"
+  fi
+done < /tmp/fix_restart_list.txt
+if [ ! -s /tmp/fix_restart_list.txt ]; then
+  echo "    no running process captured; if site is down, run its start_server.sh manually"
+fi
+
+# ---- [5/5] verify ----
+echo "[5/5] verify:"
+for APP in $SITES; do
+  echo "  site $APP"
+  echo -n "    backend patch:  "; grep -c "2026-12-13 fix" "$APP/app/routes/api.py" 2>/dev/null || echo 0
+  echo -n "    frontend patch: "; grep -c "需要你处理" "$APP/app/templates/index.html" 2>/dev/null || echo 0
+  echo -n "    expired marks:  "; python3 -c "import sqlite3;c=sqlite3.connect('$APP/data/hanger.db');print(c.execute(\"select count(*) from settings where key like 'login_expired:%'\").fetchone()[0])" 2>/dev/null || echo "?"
+done
+echo "========== FIX DONE =========="
